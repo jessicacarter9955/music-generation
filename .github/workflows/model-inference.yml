@@ -1,0 +1,55 @@
+name: Real model inference CPU
+on:
+  push:
+    paths:
+      - '.github/workflows/model-inference.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CUDA_VISIBLE_DEVICES: ''
+      OMP_NUM_THREADS: '4'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Resource baseline
+        run: |
+          mkdir -p evidence
+          (nproc; free -h; df -h .) | tee evidence/resources.txt
+      - name: Compile CPU and download minimal weights
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/ServeurpersoCom/acestep.cpp.git upstream
+          git -C upstream rev-parse HEAD | tee evidence/commit.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y libopenblas-dev ffmpeg
+          cd upstream
+          bash buildcpu.sh
+          python -m pip install huggingface_hub
+          /usr/bin/time -v bash models.sh --lm 0.6B --quant Q4_K_M
+          du -sh models
+      - name: Generate original music on CPU
+        run: |
+          cd upstream
+          cat > request.json <<'EOF'
+          {"caption":"Warm upbeat acoustic pop, gentle guitar and drums, clear singing","lyrics":"[Verse]\nMorning light across the sky\nWe will let the moment fly","duration":20,"bpm":100,"keyscale":"C major","timesignature":"4","vocal_language":"en","inference_steps":8,"seed":42,"output_format":"wav16"}
+          EOF
+          /usr/bin/time -v ./build/ace-lm --models models --request request.json 2>&1 | tee ../evidence/lm-time.txt
+          /usr/bin/time -v ./build/ace-synth --models models --request request0.json 2>&1 | tee ../evidence/synth-time.txt
+          find . -maxdepth 1 -name '*.wav' -exec cp {} ../evidence/ \;
+          test -n "$(find ../evidence -name '*.wav' -size +10k -print -quit)"
+          for f in ../evidence/*.wav; do ffprobe -v error -show_entries format=duration,size -of json "$f"; done
+      - name: Final resource snapshot
+        if: always()
+        run: (free -h; df -h .) | tee evidence/resources-final.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inference-evidence
+          path: evidence/
+          retention-days: 3
